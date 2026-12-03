@@ -1,0 +1,361 @@
+# Datadog Monitors: RDS SQL Server Fleet (Post-Migration), corrected
+# Environment: Production (us-east-1)
+# Owner: DBA Team (Moses Efretuei)
+#
+# Placeholders like ${monitor.<key>.id} are resolved to monitor IDs by our Terraform/apply tooling.
+
+monitors:
+
+  # ===========================================================================
+  # Monitor 1: CPU utilization (per instance)
+  # Fixes: 15m window (5m paged on short spikes), warning no longer pages,
+  #        PD auto-resolve via alert_recovery, no-data handled with eval delay,
+  #        tags/scope/name.
+  # ===========================================================================
+  - key: rds_cpu_high
+    name: "[P2] DBA - RDS SQL Server - CPU High on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      avg(last_15m):avg:aws.rds.cpuutilization{dbms:sqlserver,env:production} by {dbinstanceidentifier} >= 90
+    monitor_thresholds:
+      critical: 90
+      critical_recovery: 85
+      warning: 80
+      warning_recovery: 70
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: true
+    no_data_timeframe: 30
+    renotify_interval: 60
+    include_tags: true
+    priority: 2
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+      - "etl_sensitive:true"
+    message: |
+      CPU on {{dbinstanceidentifier.name}} is {{value}}% (threshold {{threshold}}%) over 15 minutes.
+      First checks: Database Insights top SQL by CPU, sys.dm_exec_requests for runaway queries,
+      Query Store regressed queries. Runbook: Task 5 "High CPU on RDS SQL Server".
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_warning}}@slack-dbre-alerts-production{{/is_warning}}
+      {{#is_alert_recovery}}CPU recovered on {{dbinstanceidentifier.name}}. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+      {{#is_warning_recovery}}CPU back to normal on {{dbinstanceidentifier.name}}. @slack-dbre-alerts-production{{/is_warning_recovery}}
+
+  # ===========================================================================
+  # Monitor 2: Free storage space, as a percentage of allocated storage
+  # Fixes: 10 GB absolute is far too late on a 1.6 TB volume (one index rebuild
+  #        can use more than that). Percent thresholds work on any instance size.
+  #        Message corrected: a full RDS instance goes to storage-full and stops
+  #        accepting work. It does not just go read-only.
+  #        Not muted during ETL: ETL is exactly when space disappears.
+  # ===========================================================================
+  - key: rds_free_storage_low
+    name: "[P1] DBA - RDS SQL Server - Free Storage Low on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      min(last_15m):100 * min:aws.rds.free_storage_space{dbms:sqlserver,env:production} by {dbinstanceidentifier} / max:aws.rds.total_storage_space{dbms:sqlserver,env:production} by {dbinstanceidentifier} <= 8
+    monitor_thresholds:
+      critical: 8
+      warning: 15
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    renotify_interval: 30
+    include_tags: true
+    priority: 1
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+    message: |
+      Free storage on {{dbinstanceidentifier.name}} is {{value}}% of allocated (threshold {{threshold}}%).
+      Storage autoscaling acts below 10% free and then waits 6 hours. Critical means autoscaling has
+      not kept up, or the instance is at max_allocated_storage.
+      If storage runs out, the instance goes to storage-full and stops accepting writes.
+      Actions: check log reuse wait (sys.databases.log_reuse_wait_desc), tempdb growth, recent index
+      rebuilds; raise allocated/max storage in Terraform (modify-db-instance as break-glass).
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_warning}}@slack-dbre-alerts-production{{/is_warning}}
+      {{#is_alert_recovery}}Storage recovered on {{dbinstanceidentifier.name}}. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+
+  # ===========================================================================
+  # Monitor 3: Multi-AZ synchronization lag (REPLACES "SQL Server replica lag alert")
+  # Fix: aws.rds.replica_lag covers read replicas only and has no data for a
+  #      Multi-AZ standby. With notify_no_data on, the old monitor sent constant
+  #      no-data alerts or stayed silent during a real problem. This uses the
+  #      Datadog SQL Server integration's Always On metric per database.
+  #      Agent-sourced, so no CloudWatch delay. Never muted.
+  # Detail: Multi-AZ on SQL Server 2022 runs a synchronous AG, so healthy lag is
+  #         close to 0 s. Sustained seconds of lag means the standby can't harden
+  #         log fast enough (usually storage I/O or network), and RDS won't fail
+  #         over until it is back in sync.
+  # ===========================================================================
+  - key: rds_multiaz_sync_lag
+    name: "[P1] DBA - RDS SQL Server - Multi-AZ Sync Lag on {{dbinstanceidentifier.name}} ({{db.name}})"
+    type: "query alert"
+    query: |
+      avg(last_10m):max:sqlserver.ao.secondary_lag_seconds{dbms:sqlserver,env:production} by {dbinstanceidentifier,db} >= 60
+    monitor_thresholds:
+      critical: 60
+      critical_recovery: 30
+      warning: 15
+      warning_recovery: 5
+    evaluation_delay: 0
+    require_full_window: false
+    notify_no_data: true
+    no_data_timeframe: 20
+    renotify_interval: 30
+    include_tags: true
+    priority: 1
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+    message: |
+      Multi-AZ standby for {{db.name}} on {{dbinstanceidentifier.name}} is {{value}}s behind (threshold {{threshold}}s).
+      While lagging, failover readiness is reduced and commits slow down (HADR_SYNC_COMMIT waits).
+      Check in this order: write latency and disk queue depth, write IOPS vs provisioned IOPS, burst
+      balance (should be no data on gp3), log send queue (sqlserver.ao.log_send_queue_size), large
+      transactions or index rebuilds, open RDS events (Multi-AZ conversion or reseed).
+      No data here means the Datadog Agent lost its connection or the AG DMVs aren't visible to the
+      datadog login. Treat that as blind, not healthy.
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_warning}}@slack-dbre-alerts-production{{/is_warning}}
+      {{#is_no_data}}@slack-dbre-alerts-production Sync lag metric missing for {{dbinstanceidentifier.name}}.{{/is_no_data}}
+      {{#is_alert_recovery}}Standby back in sync for {{db.name}} on {{dbinstanceidentifier.name}}. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+
+  # ===========================================================================
+  # Monitor 4: Database connections
+  # Fixes: critical never paged, no priority/tags, no warning routing.
+  #        450 is about 1.6x our normal peak (about 285 on a busy evening). I'd
+  #        revisit with an anomaly monitor after 30 days of baseline.
+  # ===========================================================================
+  - key: rds_connections_high
+    name: "[P2] DBA - RDS SQL Server - Connections High on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      avg(last_10m):avg:aws.rds.database_connections{dbms:sqlserver,env:production} by {dbinstanceidentifier} >= 450
+    monitor_thresholds:
+      critical: 450
+      warning: 350
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    renotify_interval: 60
+    include_tags: true
+    priority: 2
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+      - "etl_sensitive:true"
+    message: |
+      {{dbinstanceidentifier.name}} has {{value}} connections (threshold {{threshold}}).
+      Likely a connection pool leak, a retry storm after a failover, or blocking causing pile-up.
+      Check sys.dm_exec_sessions grouped by program_name/host_name, and blocking chains.
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_warning}}@slack-dbre-alerts-production{{/is_warning}}
+      {{#is_alert_recovery}}Connections normal on {{dbinstanceidentifier.name}}. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+
+  # ===========================================================================
+  # Monitor 5: Total IOPS vs provisioned (replaces "high write iops on rds")
+  # Fixes: gp3 provisioned IOPS is a limit on read + write combined, so watching
+  #        writes alone misses saturation. Thresholds are now 80%/90% of our
+  #        standard 12,000 provisioned IOPS (Task 2) instead of an arbitrary
+  #        10,000. Name fixed. Still Slack-only: it's an early warning, and the
+  #        write-latency monitor below is the one that pages.
+  #        Instances with different provisioned IOPS get their own copy from the
+  #        Terraform module, with thresholds = 0.8 / 0.9 x var.iops.
+  # ===========================================================================
+  - key: rds_iops_near_provisioned
+    name: "[P3] DBA - RDS SQL Server - IOPS Near Provisioned Limit on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      avg(last_10m):avg:aws.rds.read_iops{dbms:sqlserver,env:production,iops_tier:12000} by {dbinstanceidentifier} + avg:aws.rds.write_iops{dbms:sqlserver,env:production,iops_tier:12000} by {dbinstanceidentifier} >= 10800
+    monitor_thresholds:
+      critical: 10800
+      warning: 9600
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    renotify_interval: 120
+    include_tags: true
+    priority: 3
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+      - "etl_sensitive:true"
+    message: |
+      Total IOPS on {{dbinstanceidentifier.name}} is {{value}} against 12,000 provisioned (threshold {{threshold}}).
+      At the limit, I/O queues and latency climb, and Multi-AZ commits slow down.
+      Review active transactions, index maintenance and recent deployments. If sustained, raise
+      provisioned IOPS in Terraform (online change for gp3).
+
+      @slack-dbre-alerts-production
+
+  # ===========================================================================
+  # NEW: Write latency (the user-facing symptom of storage saturation; pages)
+  # ===========================================================================
+  - key: rds_write_latency_high
+    name: "[P1] DBA - RDS SQL Server - Write Latency High on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      avg(last_10m):avg:aws.rds.write_latency{dbms:sqlserver,env:production} by {dbinstanceidentifier} >= 0.02
+    monitor_thresholds:
+      critical: 0.02
+      warning: 0.01
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    renotify_interval: 30
+    include_tags: true
+    priority: 1
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+    message: |
+      Average write latency on {{dbinstanceidentifier.name}} is {{value}}s (threshold {{threshold}}s, 20 ms critical).
+      Check disk queue depth, total IOPS vs provisioned, throughput vs provisioned, and burst balance.
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_warning}}@slack-dbre-alerts-production{{/is_warning}}
+      {{#is_alert_recovery}}Write latency normal on {{dbinstanceidentifier.name}}. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+
+  # ===========================================================================
+  # NEW: Forecast, storage exhaustion within 14 days
+  # The linear forecast of free storage, evaluated over the next 14 days, alerts
+  # when free space is projected to hit 0. That gives us at least 14 days' notice.
+  # With autoscaling on, "exhaustion" really means hitting max_allocated_storage,
+  # because free space is measured against what's allocated now. This also
+  # catches the cost side: runaway growth that autoscaling would quietly pay for.
+  # ===========================================================================
+  - key: rds_storage_forecast_14d
+    name: "[P3] DBA - RDS SQL Server - Storage Projected Full Within 14 Days on {{dbinstanceidentifier.name}}"
+    type: "query alert"
+    query: |
+      min(next_14d):forecast(min:aws.rds.free_storage_space{dbms:sqlserver,env:production} by {dbinstanceidentifier}, 'linear', 1, interval='60m', history='4w', model='default') <= 0
+    monitor_thresholds:
+      critical: 0
+      critical_recovery: 1
+    monitor_threshold_windows:
+      trigger_window: "last_6h"
+      recovery_window: "last_6h"
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    renotify_interval: 1440
+    include_tags: true
+    priority: 3
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+    message: |
+      At the current growth trend, {{dbinstanceidentifier.name}} runs out of free storage within 14 days.
+      Open a ticket: confirm growth source (data, log, tempdb, SSISDB), then plan a Terraform change to
+      allocated_storage / max_allocated_storage in business hours. RDS storage can grow but never shrink,
+      so check the growth is real before adding space.
+
+      @slack-dbre-alerts-production
+
+  # ===========================================================================
+  # NEW: Fleet-level helper. Counts instances at or above the CPU critical
+  # threshold. Used only as a component of the composite. Never notifies by itself.
+  # ===========================================================================
+  - key: rds_fleet_cpu_critical_count
+    name: "[COMPONENT] DBA - RDS SQL Server - Count of Instances at CPU Critical"
+    type: "query alert"
+    query: |
+      avg(last_15m):count_nonzero(cutoff_min(avg:aws.rds.cpuutilization{dbms:sqlserver,env:production} by {dbinstanceidentifier}, 90)) >= 2
+    monitor_thresholds:
+      critical: 2
+    evaluation_delay: 900
+    require_full_window: false
+    notify_no_data: false
+    include_tags: false
+    priority: 5
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+      - "component_only:true"
+    message: |
+      Component monitor for the fleet composite. No notifications.
+
+  # ===========================================================================
+  # NEW: Composite. Pages only when 2+ instances are critical at the same time.
+  # Monitor 1 is a multi-alert grouped by instance. The count monitor is a simple
+  # alert. Datadog applies a simple-alert component's state to every group of the
+  # multi-alert, so this composite turns critical for each critical instance ONLY
+  # while 2 or more instances are critical. A single hot instance stays a P2 on
+  # Monitor 1. A shared cause (bad deploy, noisy ETL, AZ problem, Datadog/AWS
+  # side issue) becomes one P1.
+  # ===========================================================================
+  - key: rds_fleet_multi_instance_critical
+    name: "[P1] DBA - RDS SQL Server - 2+ Instances Critical Simultaneously"
+    type: "composite"
+    query: "${monitor.rds_cpu_high.id} && ${monitor.rds_fleet_cpu_critical_count.id}"
+    notify_no_data: false
+    renotify_interval: 30
+    include_tags: true
+    priority: 1
+    tags:
+      - "team:dba"
+      - "env:production"
+      - "service:rds-sqlserver"
+      - "managed_by:terraform"
+    message: |
+      Two or more RDS SQL Server instances are at critical CPU at the same time. This one is
+      {{dbinstanceidentifier.name}}. A fleet-wide cause is likely: recent Octopus/Flyway deployment,
+      ETL running outside its window, an AZ event, or an application release.
+      Check the deployment log and AWS Health Dashboard first.
+
+      {{#is_alert}}@pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert}}
+      {{#is_alert_recovery}}Fleet CPU recovered. @pagerduty-Production-US.SQL.Instance @slack-dbre-alerts-production{{/is_alert_recovery}}
+
+downtimes:
+
+  # ===========================================================================
+  # Scheduled mute: Sunday night ETL batch window, 23:00 to 00:30 UTC
+  # - Recurring weekly, Sunday 23:00 UTC for 90 minutes (runs into Monday 00:30 UTC).
+  # - Scoped by monitor tag etl_sensitive:true: CPU, connections, IOPS only.
+  #   Storage, sync lag, write latency and the composite are NOT muted, because
+  #   those mean data-loss or outage risk even during ETL.
+  # - If a muted monitor is still alerting when the window ends, it notifies then.
+  # ===========================================================================
+  - key: etl_sunday_batch_window
+    message: "Sunday ETL batch window (23:00-00:30 UTC). ETL-sensitive DBA monitors muted. @slack-dbre-alerts-production"
+    monitor_identifier:
+      monitor_tags:
+        - "team:dba"
+        - "etl_sensitive:true"
+    scope: "env:production"
+    display_timezone: "UTC"
+    mute_first_recovery_notification: true
+    notify_end_states:
+      - "alert"
+      - "warn"
+    notify_end_types:
+      - "expired"
+    schedule:
+      timezone: "UTC"
+      recurrences:
+        - rrule: "FREQ=WEEKLY;BYDAY=SU"
+          start: "2026-12-06T23:00:00"
+          duration: "90m"
